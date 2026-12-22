@@ -2,11 +2,12 @@ import os
 import sys
 import asyncio
 import logging
+import html
 import feedparser
 import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, events
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -74,23 +75,24 @@ topic_rss_urls = {
     "Брижит Макрон": (
         "https://news.google.com/rss/search?q=%22Brigitte%20Macron%22%20OR%20"
         "%22Брижит%20Макрон%22%20OR%20%22Brigitte%20Trogneux%22"
-        "&hl=ru&gl=RU&ceid=RU:ru"
+        "%20when:2d&hl=ru&gl=RU&ceid=RU:ru"
     ),
     "Елена Зеленская": (
         "https://news.google.com/rss/search?q=%22Олена%20Зеленська%22%20OR%20"
         "%22Елена%20Зеленская%22%20OR%20%22Olena%20Zelenska%22%20OR%20"
-        "%22Elena%20Zelenskaya%22"
+        "%22Elena%20Zelenskaya%22%20when:2d"
         "&hl=ru&gl=RU&ceid=RU:ru"
     ),
     "Усольцевы": (
         "https://news.google.com/rss/search?q=%22Усольцевы%22%20OR%20"
         "%22семья%20Усольцевых%22%20OR%20%22пропажа%20Усольцевых%22%20OR%20"
-        "%22Сергей%20Усольцев%22%20OR%20%22Ирина%20Усольцева%22"
+        "%22Сергей%20Усольцев%22%20OR%20%22Ирина%20Усольцева%22%20when:2d"
         "&hl=ru&gl=RU&ceid=RU:ru"
     ),
 }
 
 sent_links = set()
+topic_feeds_initialized = False
 
 async def check_rss():
     new_links_count = 0
@@ -120,32 +122,66 @@ async def check_rss():
 
 
 async def check_topic_rss():
-    """Получает все публикации по двум выбранным персонам, без фильтра смерти."""
+    """Отправляет только новые публикации тематических лент за последние 48 часов."""
+    global topic_feeds_initialized
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=48)
+    max_per_topic = 3
     new_links_count = 0
+
     for topic, url in topic_rss_urls.items():
         try:
             parsed = await asyncio.wait_for(
                 asyncio.to_thread(feedparser.parse, url),
                 timeout=40,
             )
+            recent_entries = []
             for entry in parsed.entries:
-                title = entry.get("title", "")
-                link = entry.get("link", "")
-                if not title or not link or link in sent_links:
+                title = entry.get("title", "").strip()
+                link = entry.get("link", "").strip()
+                published = entry.get("published_parsed") or entry.get("updated_parsed")
+                if not title or not link or not published:
                     continue
+                published_at = datetime(*published[:6], tzinfo=timezone.utc)
+                if cutoff <= published_at <= now:
+                    recent_entries.append((published_at, title, link))
 
+            recent_entries.sort(key=lambda item: item[0], reverse=True)
+
+            # Первый запуск после деплоя: запоминаем текущую выдачу как базовую,
+            # чтобы не засыпать пользователя архивными публикациями.
+            if not topic_feeds_initialized:
+                for _, _, link in recent_entries:
+                    sent_links.add(link)
+                logger.info(
+                    "[ТЕМА: %s] Начальная синхронизация: сохранено %s свежих ссылок без рассылки",
+                    topic, len(recent_entries)
+                )
+                continue
+
+            sent_for_topic = 0
+            for published_at, title, link in recent_entries:
+                if link in sent_links or sent_for_topic >= max_per_topic:
+                    continue
                 sent_links.add(link)
+                sent_for_topic += 1
                 new_links_count += 1
-                logger.info("[ТЕМА: %s] Новость: %s", topic, title)
+                logger.info("[ТЕМА: %s] Новая публикация: %s", topic, title)
+                safe_title = html.escape(title)
                 await client.send_message(
                     user_id,
-                    f"📰 [{topic}] {title}\n{link}",
+                    f"📰 <b>{html.escape(topic)}</b>\n{safe_title}\n"
+                    f'<a href="{html.escape(link, quote=True)}">Открыть источник</a>',
+                    parse_mode="html",
+                    link_preview=False,
                 )
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Ошибка тематического RSS для %s (%s)", topic, url)
 
+    if not topic_feeds_initialized:
+        topic_feeds_initialized = True
     logger.info("Проверка тематических RSS завершена. Новых ссылок: %s", new_links_count)
 
 
@@ -295,10 +331,14 @@ async def main():
         logger.info("HotBot1 остановлен")
 
 
-@client.on(events.NewMessage(pattern=r"^/ping$"))
+@client.on(events.NewMessage(pattern=r"^/ping(?:@\\w+)?(?:\\s|$)"))
 async def ping_handler(event):
     logger.info("Получена команда /ping")
-    await event.respond("pong ✅")
+    try:
+        await event.respond("pong ✅")
+        logger.info("Ответ pong отправлен")
+    except Exception:
+        logger.exception("Не удалось отправить ответ на /ping")
 
 
 if __name__ == "__main__":
