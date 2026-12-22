@@ -68,9 +68,6 @@ rss_urls = [
 ]
 
 sent_links = set()
-mourn_url = "https://www.kino-teatr.ru/mourn/y2025/m11/"
-known_profiles = set()
-
 
 async def check_rss():
     new_links_count = 0
@@ -97,36 +94,6 @@ async def check_rss():
             logger.exception("Ошибка при обработке RSS %s", url)
 
     logger.info("Проверка RSS завершена. Новых ссылок: %s", new_links_count)
-
-
-async def check_mourn_page():
-    try:
-        timeout = aiohttp.ClientTimeout(total=25)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(mourn_url) as resp:
-                if resp.status != 200:
-                    logger.warning("Ошибка загрузки %s: HTTP %s", mourn_url, resp.status)
-                    return
-                html = await resp.text()
-                soup = BeautifulSoup(html, "html.parser")
-                profile_links = [
-                    "https://www.kino-teatr.ru" + a["href"]
-                    for a in soup.select("div.actor_list a")
-                    if a.get("href") and a["href"].startswith("/kino/acter/")
-                ]
-
-                new_profiles = [link for link in profile_links if link not in known_profiles]
-                for link in new_profiles:
-                    known_profiles.add(link)
-                    logger.info("[MOURN] Новая анкета: %s", link)
-                    await client.send_message(
-                        user_id,
-                        f"⚰️ [MOURN] Новая анкета опубликована:\n{link}",
-                    )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("Ошибка при проверке страницы %s", mourn_url)
 
 
 async def check_tass_keywords():
@@ -168,7 +135,6 @@ async def periodic_rss_check():
         try:
             logger.info("Начинаю цикл проверки источников")
             await check_rss()
-            await check_mourn_page()
             await check_tass_keywords()
             logger.info("Цикл проверки источников завершён за %.1f сек",
                         (datetime.now() - started).total_seconds())
