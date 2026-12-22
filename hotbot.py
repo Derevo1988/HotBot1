@@ -52,7 +52,7 @@ client = TelegramClient(
 )
 
 keywords = [
-    "умер", "умер актер", "усольцевы", "зеленская", "умер писатель", "туристка",
+    "умер", "умер актер", "зеленская", "умер писатель", "туристка",
     "умер заслуженный", "умер певец", "умер артист", "мертвым", "тело",
     "скончался", "ушел из жизни", "dead", "passed away"
 ]
@@ -66,6 +66,29 @@ rss_urls = [
     "http://feeds.reuters.com/Reuters/worldNews",
     "https://apnews.com/apf-topnews?format=rss",
 ]
+
+# Отдельные тематические RSS Google News: здесь нужны все новости о людях,
+# а не только публикации со словами о смерти. Запросы включают варианты
+# написания имён на русском, украинском, английском и французском.
+topic_rss_urls = {
+    "Брижит Макрон": (
+        "https://news.google.com/rss/search?q=%22Brigitte%20Macron%22%20OR%20"
+        "%22Брижит%20Макрон%22%20OR%20%22Brigitte%20Trogneux%22"
+        "&hl=ru&gl=RU&ceid=RU:ru"
+    ),
+    "Елена Зеленская": (
+        "https://news.google.com/rss/search?q=%22Олена%20Зеленська%22%20OR%20"
+        "%22Елена%20Зеленская%22%20OR%20%22Olena%20Zelenska%22%20OR%20"
+        "%22Elena%20Zelenskaya%22"
+        "&hl=ru&gl=RU&ceid=RU:ru"
+    ),
+    "Усольцевы": (
+        "https://news.google.com/rss/search?q=%22Усольцевы%22%20OR%20"
+        "%22семья%20Усольцевых%22%20OR%20%22пропажа%20Усольцевых%22%20OR%20"
+        "%22Сергей%20Усольцев%22%20OR%20%22Ирина%20Усольцева%22"
+        "&hl=ru&gl=RU&ceid=RU:ru"
+    ),
+}
 
 sent_links = set()
 
@@ -94,6 +117,36 @@ async def check_rss():
             logger.exception("Ошибка при обработке RSS %s", url)
 
     logger.info("Проверка RSS завершена. Новых ссылок: %s", new_links_count)
+
+
+async def check_topic_rss():
+    """Получает все публикации по двум выбранным персонам, без фильтра смерти."""
+    new_links_count = 0
+    for topic, url in topic_rss_urls.items():
+        try:
+            parsed = await asyncio.wait_for(
+                asyncio.to_thread(feedparser.parse, url),
+                timeout=40,
+            )
+            for entry in parsed.entries:
+                title = entry.get("title", "")
+                link = entry.get("link", "")
+                if not title or not link or link in sent_links:
+                    continue
+
+                sent_links.add(link)
+                new_links_count += 1
+                logger.info("[ТЕМА: %s] Новость: %s", topic, title)
+                await client.send_message(
+                    user_id,
+                    f"📰 [{topic}] {title}\n{link}",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка тематического RSS для %s (%s)", topic, url)
+
+    logger.info("Проверка тематических RSS завершена. Новых ссылок: %s", new_links_count)
 
 
 async def check_tass_keywords():
@@ -135,6 +188,7 @@ async def periodic_rss_check():
         try:
             logger.info("Начинаю цикл проверки источников")
             await check_rss()
+            await check_topic_rss()
             await check_tass_keywords()
             logger.info("Цикл проверки источников завершён за %.1f сек",
                         (datetime.now() - started).total_seconds())
