@@ -1,46 +1,62 @@
 import os
+import sys
 import asyncio
+import logging
 import feedparser
 import aiohttp
 from aiohttp import web
-from pathlib import Path
 from telethon import TelegramClient, events
 from datetime import datetime
 from bs4 import BeautifulSoup
-import re
-from collections import Counter
-
-# 1️⃣ Загружаем .env (если есть, для локального запуска)
 from dotenv import load_dotenv
+
+# Загружаем .env для локального запуска.
 load_dotenv()
 
-# 2️⃣ Функция безопасного получения переменных
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+    force=True,
+)
+logger = logging.getLogger("hotbot")
+
+
 def get_env_var(name, cast_type=str):
     value = os.getenv(name)
     if value is None:
-        raise ValueError(f"❌ Переменная {name} не найдена в окружении")
+        raise ValueError(f"Переменная {name} не найдена в окружении")
     try:
         return cast_type(value)
-    except ValueError:
-        raise ValueError(f"❌ Значение переменной {name} ('{value}') не соответствует типу {cast_type.__name__}")
+    except ValueError as exc:
+        raise ValueError(
+            f"Значение переменной {name} не соответствует типу {cast_type.__name__}"
+        ) from exc
 
-# 3️⃣ Получаем переменные окружения
+
 api_id = get_env_var("API_ID", int)
 api_hash = get_env_var("API_HASH")
 bot_token = get_env_var("BOT_TOKEN")
 user_id = get_env_var("USER_ID", int)
 
-# 4️⃣ Создаём Telegram клиента как БОТА
-client = TelegramClient('monitor_session', api_id, api_hash)
+# Telethon сам переподключается при временных сетевых сбоях.
+client = TelegramClient(
+    "monitor_session",
+    api_id,
+    api_hash,
+    connection_retries=None,
+    retry_delay=5,
+    auto_reconnect=True,
+    request_retries=5,
+    timeout=10,
+)
 
-# 5️⃣ Ключевые слова для поиска
 keywords = [
-    "умер", "умер актер", "усольцевы", "зеленская", "умер писатель", "туристка", "умер заслуженный",
-    "умер певец", "умер артист", "мертвым", "тело", "скончался", "ушел из жизни",
-    "dead", "passed away"
+    "умер", "умер актер", "усольцевы", "зеленская", "умер писатель", "туристка",
+    "умер заслуженный", "умер певец", "умер артист", "мертвым", "тело",
+    "скончался", "ушел из жизни", "dead", "passed away"
 ]
 
-# 6️⃣ RSS фиды для мониторинга
 rss_urls = [
     "https://www.tass.ru/rss/v2.xml",
     "https://ria.ru/export/rss2/index.xml",
@@ -48,164 +64,191 @@ rss_urls = [
     "https://russian.rt.com/rss",
     "https://lenta.ru/rss/news",
     "http://feeds.reuters.com/Reuters/worldNews",
-    "https://apnews.com/apf-topnews?format=rss"
+    "https://apnews.com/apf-topnews?format=rss",
 ]
 
-# 7️⃣ Хранилище уже отправленных ссылок
 sent_links = set()
 
-# 8️⃣ Функция проверки RSS с логированием
 async def check_rss():
     new_links_count = 0
     for url in rss_urls:
         try:
-            feed = feedparser.parse(url)
-            for entry in feed.entries:
-                title = entry.title.lower()
-                if any(word in title for word in keywords):
-                    if entry.link not in sent_links:
-                        sent_links.add(entry.link)
-                        new_links_count += 1
-                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🔔 [RSS] Новость: {entry.title}")
-                        await client.send_message(
-                            user_id,
-                            f"⚡ [RSS] {entry.title}\n{entry.link}"
-                        )
-        except Exception as e:
-            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ❌ Ошибка при обработке RSS {url}: {e}")
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✅ Проверка RSS завершена. Новых ссылок: {new_links_count}")
+            # feedparser.parse(url) синхронно блокировал event loop на время сети.
+            parsed = await asyncio.wait_for(
+                asyncio.to_thread(feedparser.parse, url),
+                timeout=40,
+            )
+            for entry in parsed.entries:
+                title = entry.get("title", "")
+                link = entry.get("link", "")
+                if not title or not link:
+                    continue
+                if any(word in title.lower() for word in keywords) and link not in sent_links:
+                    sent_links.add(link)
+                    new_links_count += 1
+                    logger.info("[RSS] Новость: %s", title)
+                    await client.send_message(user_id, f"⚡ [RSS] {title}\n{link}")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка при обработке RSS %s", url)
 
-# 9️⃣ Слежение за страницей памяти на kino-teatr.ru
-mourn_url = "https://www.kino-teatr.ru/mourn/y2025/m11/"
-known_profiles = set()
+    logger.info("Проверка RSS завершена. Новых ссылок: %s", new_links_count)
 
-async def check_mourn_page():
-    global known_profiles
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(mourn_url) as resp:
-                if resp.status == 200:
-                    html = await resp.text()
-                    soup = BeautifulSoup(html, "html.parser")
 
-                    profile_links = [
-                        "https://www.kino-teatr.ru" + a["href"]
-                        for a in soup.select("div.actor_list a")
-                        if a.get("href") and a["href"].startswith("/kino/acter/")
-                    ]
-
-                    new_profiles = [link for link in profile_links if link not in known_profiles]
-
-                    for link in new_profiles:
-                        known_profiles.add(link)
-                        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🔔 [MOURN] Новая анкета: {link}")
-                        await client.send_message(
-                            user_id,
-                            f"⚰️ [MOURN] Новая анкета опубликована:\n{link}"
-                        )
-                else:
-                    print(f"❌ Ошибка загрузки {mourn_url}: HTTP {resp.status}")
-    except Exception as e:
-        print(f"❌ Ошибка при проверке {mourn_url}: {e}")
-
-# 🔟 Проверка ключевых слов на tass.ru/feed
 async def check_tass_keywords():
     url = "https://tass.ru/feed"
     try:
-        async with aiohttp.ClientSession() as session:
+        timeout = aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
-                    print(f"❌ Ошибка загрузки TASS: HTTP {resp.status}")
+                    logger.warning("Ошибка загрузки TASS: HTTP %s", resp.status)
                     return
-
                 html = await resp.text()
                 soup = BeautifulSoup(html, "html.parser")
 
-                articles = soup.find_all("article")
-                for article in articles:
+                for article in soup.find_all("article"):
                     title_tag = article.find("a")
                     if not title_tag:
                         continue
-
-                    title = title_tag.get_text(" ", strip=True).lower()
-                    link = title_tag["href"]
-
+                    title = title_tag.get_text(" ", strip=True)
+                    link = title_tag.get("href", "")
+                    if not title or not link:
+                        continue
                     if not link.startswith("http"):
                         link = "https://tass.ru" + link
 
-                    if any(word in title for word in keywords):
-                        if link not in sent_links:
-                            sent_links.add(link)
-                            print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 🔔 [TASS] Новость: {title}")
-                            await client.send_message(
-                                user_id,
-                                f"⚡ [TASS] {title}\n{link}"
-                            )
-    except Exception as e:
-        print(f"❌ Ошибка при проверке TASS: {e}")
+                    if any(word in title.lower() for word in keywords) and link not in sent_links:
+                        sent_links.add(link)
+                        logger.info("[TASS] Новость: %s", title)
+                        await client.send_message(user_id, f"⚡ [TASS] {title}\n{link}")
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Ошибка при проверке TASS")
 
-# 1️⃣1️⃣ Цикл проверки
+
 async def periodic_rss_check():
     while True:
-        await check_rss()
-        await check_mourn_page()
-        await check_tass_keywords()
+        started = datetime.now()
+        try:
+            logger.info("Начинаю цикл проверки источников")
+            await check_rss()
+            await check_tass_keywords()
+            logger.info("Цикл проверки источников завершён за %.1f сек",
+                        (datetime.now() - started).total_seconds())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Сбой цикла мониторинга; следующая попытка через 10 секунд")
+            await asyncio.sleep(10)
+            continue
         await asyncio.sleep(60)
 
-# 1️⃣2️⃣ Webhook сервер
-async def webhook(request):
+
+async def telegram_connection_guard():
+    """Проверяет живость Telegram-соединения и восстанавливает его при сбое."""
+    retry_delay = 5
+    while True:
+        try:
+            if not client.is_connected():
+                logger.warning("Соединение Telethon потеряно; пробую подключиться")
+                await client.connect()
+
+            if not await client.is_user_authorized():
+                logger.error("Сессия Telegram не авторизована; повторная авторизация бота")
+                await client.start(bot_token=bot_token)
+
+            # RPC-проверка выявляет ситуацию, когда сокет формально подключён,
+            # но запросы к Telegram уже не проходят.
+            await asyncio.wait_for(client.get_me(), timeout=20)
+            if retry_delay != 5:
+                logger.info("Соединение с Telegram восстановлено")
+            retry_delay = 5
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Проверка Telegram не прошла; повтор через %s сек", retry_delay)
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.exception("Ошибка при отключении нерабочего соединения")
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 60)
+            continue
+
+        await asyncio.sleep(30)
+
+
+async def clear_unused_webhook():
+    """Бот получает обновления через Telethon, поэтому Bot API webhook не нужен."""
+    url = f"https://api.telegram.org/bot{bot_token}/deleteWebhook"
     try:
-        data = await request.json()
-        # Обрабатываем обновление через Telethon
-        updates = [data] if isinstance(data, dict) else data.get('updates', [])
-        for update in updates:
-            event = events.NewMessage.Event(update)
-            await client._handle_update(event)
-        return web.Response(text="OK")
-    except Exception as e:
-        print(f"❌ Webhook error: {e}")
-        return web.Response(text="Error", status=500)
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json={"drop_pending_updates": False}) as resp:
+                result = await resp.json()
+                if resp.status == 200 and result.get("ok"):
+                    logger.info("Неиспользуемый Bot API webhook отключён")
+                else:
+                    logger.warning("Не удалось отключить Bot API webhook: %s", result)
+    except Exception:
+        # Ошибка очистки webhook не должна мешать запуску Telethon.
+        logger.exception("Не удалось проверить/отключить Bot API webhook")
 
-# 1️⃣3️⃣ Установка webhook через Bot API
-async def set_webhook_manually(bot_token, webhook_url):
-    async with aiohttp.ClientSession() as session:
-        url = f"https://api.telegram.org/bot{bot_token}/setWebhook?url={webhook_url}"
-        async with session.get(url) as resp:
-            result = await resp.json()
-            if result.get("ok"):
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✅ Webhook установлен: {webhook_url}")
-            else:
-                print(f"❌ Ошибка установки webhook: {result}")
 
-# 1️⃣4️⃣ Запуск бота
+async def health(request):
+    connected = client.is_connected()
+    return web.json_response({
+        "status": "ok" if connected else "degraded",
+        "telegram_connected": connected,
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+    })
+
+
 async def main():
-    # Запускаем клиент
+    logger.info("Запуск HotBot1")
     await client.start(bot_token=bot_token)
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✅ Бот запущен")
+    me = await client.get_me()
+    logger.info("Telethon подключён. Бот авторизован: %s", getattr(me, "username", None))
 
-    # Устанавливаем webhook
-    webhook_url = os.getenv("WEBHOOK_URL", "https://hotbot1-4.onrender.com/webhook")
-    await set_webhook_manually(bot_token, webhook_url)
+    await clear_unused_webhook()
 
-    # Запускаем периодическую проверку
-    asyncio.create_task(periodic_rss_check())
+    monitor_task = asyncio.create_task(periodic_rss_check(), name="news-monitor")
+    guard_task = asyncio.create_task(telegram_connection_guard(), name="telegram-watchdog")
 
-    # Запускаем aiohttp сервер
     app = web.Application()
-    app.router.add_post('/webhook', webhook)
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', 10000)
+
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✅ Webhook сервер запущен на порту 10000")
+    logger.info("HTTP health server запущен на порту %s (/health)", port)
+    logger.info("Мониторинг новостей запущен; интервал проверки — 60 секунд")
 
-    # Держим приложение активным
-    await asyncio.Event().wait()
+    try:
+        await asyncio.gather(monitor_task, guard_task)
+    finally:
+        for task in (monitor_task, guard_task):
+            task.cancel()
+        await asyncio.gather(monitor_task, guard_task, return_exceptions=True)
+        await runner.cleanup()
+        await client.disconnect()
+        logger.info("HotBot1 остановлен")
 
-# 1️⃣5️⃣ Команда /ping
-@client.on(events.NewMessage(pattern="/ping"))
+
+@client.on(events.NewMessage(pattern=r"^/ping$"))
 async def ping_handler(event):
+    logger.info("Получена команда /ping")
     await event.respond("pong ✅")
 
+
 if __name__ == "__main__":
-    client.loop.run_until_complete(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Получен сигнал остановки")
