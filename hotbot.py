@@ -331,7 +331,7 @@ async def main():
         logger.info("HotBot1 остановлен")
 
 
-@client.on(events.NewMessage(pattern=r"^/ping(?:@\\w+)?(?:\\s|$)"))
+@client.on(events.NewMessage(pattern=r"^/ping(?:@\w+)?(?:\s|$)"))
 async def ping_handler(event):
     logger.info("Получена команда /ping")
     try:
