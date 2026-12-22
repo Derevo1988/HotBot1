@@ -133,7 +133,7 @@ async def check_topic_rss():
                 logger.info("[ТЕМА: %s] Новость: %s", topic, title)
                 await client.send_message(
                     user_id,
-                    f"📰 [{topic}] {title}\\n{link}",
+                    f"📰 [{topic}] {title}\n{link}",
                 )
         except asyncio.CancelledError:
             raise
