@@ -131,10 +131,10 @@ async def check_rss():
                 if not title or not link:
                     continue
                 if any(word in title.lower() for word in keywords) and link not in sent_links:
+                    await send_message(user_id, f"⚡ [RSS] {title}\n{link}")
                     sent_links.add(link)
                     new_links_count += 1
                     logger.info("[RSS] Новость: %s", title)
-                    await send_message(user_id, f"⚡ [RSS] {title}\n{link}")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -394,7 +394,6 @@ async def main():
         except Exception:
             logger.exception("Первичная проверка Telegram API не прошла; запущу повторные попытки")
 
-        last_poll_success = time.monotonic()
         mark_monitor_progress("запуск RSS")
         tasks = [
             asyncio.create_task(supervise_monitor(), name="rss-supervisor"),
