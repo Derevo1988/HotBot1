@@ -84,7 +84,7 @@ async def process_updates(session, state):
         message = update.get("message") or update.get("edited_message") or {}
         text = (message.get("text") or "").strip()
         chat_id = (message.get("chat") or {}).get("id")
-        match = re.match(r"^/ping(?:@([A-Za-z0-9_]+))?(?:\\s|$)", text)
+        match = re.match(r"^/ping(?:@([A-Za-z0-9_]+))?(?:\s|$)", text)
         if match and chat_id:
             await send(session, chat_id, "pong ✅")
             log.info("Ответ на /ping отправлен")
