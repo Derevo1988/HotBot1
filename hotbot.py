@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import asyncio
 import logging
 import html
@@ -94,9 +95,20 @@ topic_rss_urls = {
 sent_links = set()
 topic_feeds_initialized = False
 
+# Отдельный watchdog следит за задачей мониторинга, а не только за сокетом Telegram.
+monitor_last_progress_at = time.monotonic()
+monitor_stage = "запуск"
+
+
+def mark_monitor_progress(stage):
+    global monitor_last_progress_at, monitor_stage
+    monitor_last_progress_at = time.monotonic()
+    monitor_stage = stage
+
 async def check_rss():
     new_links_count = 0
-    for url in rss_urls:
+    for index, url in enumerate(rss_urls, start=1):
+        mark_monitor_progress(f"основной RSS {index}/{len(rss_urls)}")
         try:
             # feedparser.parse(url) синхронно блокировал event loop на время сети.
             parsed = await asyncio.wait_for(
@@ -130,6 +142,7 @@ async def check_topic_rss():
     new_links_count = 0
 
     for topic, url in topic_rss_urls.items():
+        mark_monitor_progress(f"тематический RSS: {topic}")
         try:
             parsed = await asyncio.wait_for(
                 asyncio.to_thread(feedparser.parse, url),
@@ -186,6 +199,7 @@ async def check_topic_rss():
 
 
 async def check_tass_keywords():
+    mark_monitor_progress("RSS ТАСС")
     url = "https://tass.ru/feed"
     try:
         timeout = aiohttp.ClientTimeout(total=25)
@@ -235,6 +249,36 @@ async def periodic_rss_check():
             await asyncio.sleep(10)
             continue
         await asyncio.sleep(60)
+
+
+async def monitor_supervisor():
+    """Перезапускает только зависшую задачу мониторинга, не трогая HTTP и Telegram."""
+    while True:
+        worker = asyncio.create_task(periodic_rss_check(), name="news-monitor-worker")
+        logger.info("Watchdog мониторинга запустил рабочую задачу")
+        while not worker.done():
+            await asyncio.sleep(30)
+            stalled_for = time.monotonic() - monitor_last_progress_at
+            if stalled_for > 180:
+                logger.error(
+                    "Мониторинг не продвигался %.0f сек (этап: %s); перезапускаю задачу",
+                    stalled_for, monitor_stage
+                )
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                break
+
+        if worker.done():
+            try:
+                worker.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Рабочая задача мониторинга аварийно завершилась")
+            else:
+                logger.error("Рабочая задача мониторинга неожиданно завершилась без ошибки")
+        mark_monitor_progress("перезапуск мониторинга")
+        await asyncio.sleep(5)
 
 
 async def telegram_connection_guard():
@@ -290,9 +334,15 @@ async def clear_unused_webhook():
 
 async def health(request):
     connected = client.is_connected()
+    progress_age = time.monotonic() - monitor_last_progress_at
+    monitor_stalled = progress_age > 180
+    healthy = connected and not monitor_stalled
     return web.json_response({
-        "status": "ok" if connected else "degraded",
+        "status": "ok" if healthy else "degraded",
         "telegram_connected": connected,
+        "monitor_stalled": monitor_stalled,
+        "monitor_stage": monitor_stage,
+        "monitor_progress_seconds_ago": round(progress_age, 1),
         "time": datetime.now().astimezone().isoformat(timespec="seconds"),
     })
 
@@ -305,7 +355,7 @@ async def main():
 
     await clear_unused_webhook()
 
-    monitor_task = asyncio.create_task(periodic_rss_check(), name="news-monitor")
+    monitor_task = asyncio.create_task(monitor_supervisor(), name="news-monitor-watchdog")
     guard_task = asyncio.create_task(telegram_connection_guard(), name="telegram-watchdog")
 
     app = web.Application()
